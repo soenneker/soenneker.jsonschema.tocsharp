@@ -46,7 +46,7 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2821" />
+        <PackageReference Include="Soenneker.Utils.Json" Version="11.0.2823" />
     </ItemGroup>
     <ItemGroup>
         <EmbeddedResource Include="Templates\*.txt" LogicalName="JsonSchema.Templates.%(Filename)%(Extension)" />
