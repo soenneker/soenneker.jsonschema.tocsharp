@@ -56,16 +56,16 @@ public sealed class JsonSchemaToCSharp : IJsonSchemaToCSharp
         string output = Path.GetFullPath(outputDirectory);
         string json = await _fileUtil.Read(input, cancellationToken: cancellationToken).ConfigureAwait(false);
         JsonSchemaToCSharpResult result = Generate(json, options, cancellationToken);
-        var paths = new List<(string Path, string Source)>();
+        var paths = new List<(string Path, string Source)>(result.Files.Count);
+        string outputPrefix = Path.TrimEndingDirectorySeparator(output) + Path.DirectorySeparatorChar;
         foreach ((string relative, string source) in result.Files)
         {
             string path = Path.GetFullPath(Path.Combine(output, relative));
-            if (!path.StartsWith(Path.TrimEndingDirectorySeparator(output) + Path.DirectorySeparatorChar,
-                    StringComparison.OrdinalIgnoreCase))
+            if (!path.StartsWith(outputPrefix, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Generated path escaped the output directory.");
             if (string.Equals(path, input, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Output would overwrite the input schema.");
-            if (await _fileUtil.Exists(path, cancellationToken).ConfigureAwait(false) && options?.Overwrite != true)
+            if (options?.Overwrite != true && await _fileUtil.Exists(path, cancellationToken).ConfigureAwait(false))
                 throw new IOException("Output file already exists: " + path);
             paths.Add((path, source));
         }
