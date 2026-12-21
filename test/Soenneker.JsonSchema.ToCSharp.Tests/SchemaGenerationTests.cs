@@ -21,6 +21,29 @@ public sealed class SchemaGenerationTests : HostedUnitTest
     }
 
     [Test]
+    public async ValueTask AnyOf_preserves_first_matching_string_branch(CancellationToken cancellationToken)
+    {
+        var result = _generator.Generate("""
+            {"title":"Choice","anyOf":[{"enum":["first","second"]},{"type":"string","pattern":"^other"}]}
+            """, new() { Namespace = "Example" }, cancellationToken: cancellationToken);
+        if (!result.Files.Values.Any(source => source.Contains("reader.ValueTextEquals(") && source.Contains(".FromVariant1(")))
+            throw new Exception("Expected a direct enum reader in the union converter.");
+
+        await CompileAndRun(result, """
+            using System.Text.Json;
+            using Example;
+            using Example.Models;
+            var options = SchemaJsonContext.Default.Options;
+            if (JsonSerializer.Deserialize<Choice>("\"\\u0066irst\"", options)!.Variant != 1 ||
+                JsonSerializer.Deserialize<Choice>("\"other\"", options)!.Variant != 2)
+                throw new System.Exception("Incorrect union variant.");
+            try { JsonSerializer.Deserialize<Choice>("\"invalid\"", options); }
+            catch (JsonException) { return; }
+            throw new System.Exception("Invalid union accepted.");
+            """, cancellationToken: cancellationToken);
+    }
+
+    [Test]
     public async ValueTask Unions_use_string_and_numeric_constraints(CancellationToken cancellationToken)
     {
         var result = _generator.Generate("""
