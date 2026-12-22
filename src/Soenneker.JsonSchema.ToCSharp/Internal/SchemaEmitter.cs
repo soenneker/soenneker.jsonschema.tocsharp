@@ -503,11 +503,13 @@ internal sealed class SchemaEmitter
         code.AppendLine("[global::System.Text.Json.Serialization.JsonConverter(typeof(" + converter + "))]");
         code.AppendLine("public enum " + name + "\n{");
         var members = new HashSet<string>(StringComparer.Ordinal) { name, "value__" };
-        var mapping = new List<(string Json, string Member)>();
-        foreach (JsonNode value in values.Where(x => x != null).Select(x => x!))
+        var mapping = new List<(string Json, string Member)>(values.Count);
+        var seen = new HashSet<string>(values.Count, StringComparer.Ordinal);
+        foreach (JsonNode? value in values)
         {
+            if (value == null) continue;
             string text = value.GetValue<string>();
-            if (mapping.Any(x => x.Json == text))
+            if (!seen.Add(text))
                 throw new ArgumentException("Duplicate enum value at " + Location(schema));
             string member = CSharpNames.Unique(text, members);
             mapping.Add((text, member));
