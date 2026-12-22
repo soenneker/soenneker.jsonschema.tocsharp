@@ -1,7 +1,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
-using System.Security;
+using System.Runtime.CompilerServices;
 using Soenneker.Utils.Json;
 
 namespace Soenneker.JsonSchema.ToCSharp.Internal;
@@ -78,7 +78,37 @@ internal static class CSharpNames
         return candidate;
     }
 
-    internal static string Literal(string value) => JsonUtil.Serialize(value, GeneratorJsonContext.Default.String);
-    internal static string Xml(string value) => SecurityElement.Escape(value)!.Replace("\r", " ").Replace("\n", " ");
-}
+    internal static string Literal(string value) =>
+        value.AsSpan().IndexOfAnyExcept(_lettersAndDigits) < 0 ? string.Concat("\"", value, "\"") : JsonUtil.Serialize(value, GeneratorJsonContext.Default.String);
 
+    private static readonly SearchValues<char> _xmlSpecial =
+        SearchValues.Create("&<>\"'\r\n");
+
+    internal static string Xml(string value)
+    {
+        int first = value.AsSpan().IndexOfAny(_xmlSpecial);
+        if (first < 0)
+            return value;
+
+        var builder = new DefaultInterpolatedStringHandler(value.Length, 0, null, stackalloc char[256]);
+        ReadOnlySpan<char> remaining = value;
+        do
+        {
+            builder.AppendFormatted(remaining[..first]);
+            builder.AppendLiteral(remaining[first] switch
+            {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '"' => "&quot;",
+                '\'' => "&apos;",
+                _ => " "
+            });
+            remaining = remaining[(first + 1)..];
+            first = remaining.IndexOfAny(_xmlSpecial);
+        } while (first >= 0);
+
+        builder.AppendFormatted(remaining);
+        return builder.ToStringAndClear();
+    }
+}
