@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
@@ -76,13 +77,21 @@ internal sealed class SchemaEmitter
         string[] optionalTypes = _optionalTypes.OrderBy(t => t, StringComparer.Ordinal).ToArray();
         using var registration = new PooledStringBuilder(4096);
         foreach (string type in optionalTypes)
-            registration.AppendLine("        if (type == typeof(Optional<" + type + ">)) return OptionalConverter<" + type + ">.Instance;");
-        string converters = registration.ToString();
-        _files["Optional.cs"] = Template("Optional").Replace("@@NAMESPACE@@", _options.Namespace).Replace("@@CONVERTERS@@", converters);
+        {
+            registration.Append("        if (type == typeof(Optional<");
+            registration.Append(type);
+            registration.Append(">)) return OptionalConverter<");
+            registration.Append(type);
+            registration.AppendLine(">.Instance;");
+        }
 
-        foreach (string type in new[] { "OptionalConverterFactory", "OptionalConverter", "JsonTypes", "JsonTypeCache" })
-            _files[type + ".cs"] = Template(type).Replace("@@NAMESPACE@@", _options.Namespace)
-                .Replace("@@CONVERTERS@@", converters);
+        foreach (string type in new[] { "Optional", "OptionalConverterFactory", "OptionalConverter", "JsonTypes", "JsonTypeCache" })
+        {
+            string template = Template(type).Replace("@@NAMESPACE@@", _options.Namespace);
+            _files[type + ".cs"] = type == "OptionalConverterFactory"
+                ? Insert(template, "@@CONVERTERS@@", registration.AsSpan())
+                : template;
+        }
 
         HashSet<string> types = _types.Values.Select(RuntimeType).ToHashSet(StringComparer.Ordinal);
         types.UnionWith(optionalTypes.Select(t => prefix + "Optional<" + t + ">"));
@@ -93,11 +102,25 @@ internal sealed class SchemaEmitter
         {
             string propertyName = CSharpNames.Unique(type.Replace(prefix + "Models.", "").Replace(prefix, "")
                 .Replace("global::System.Collections.Generic.", "").Replace("global::System.", ""), propertyNames);
-            attributes.AppendLine("[global::System.Text.Json.Serialization.JsonSerializable(typeof(" + type + ")" +
-                (type is "bool" or "long" or "ulong" or "decimal" or "string" or _element ? "" : ", TypeInfoPropertyName = \"" + propertyName + "\"") + ")]");
+            attributes.Append("[global::System.Text.Json.Serialization.JsonSerializable(typeof(");
+            attributes.Append(type);
+            attributes.Append(")");
+            if (type is not ("bool" or "long" or "ulong" or "decimal" or "string" or _element))
+            {
+                attributes.Append(", TypeInfoPropertyName = \"");
+                attributes.Append(propertyName);
+                attributes.Append("\"");
+            }
+            attributes.AppendLine(")]");
         }
-        _files["SchemaJsonContext.cs"] = Template("SchemaJsonContext").Replace("@@NAMESPACE@@", _options.Namespace)
-            .Replace("@@TYPES@@", attributes.ToString());
+        string context = Template("SchemaJsonContext").Replace("@@NAMESPACE@@", _options.Namespace);
+        _files["SchemaJsonContext.cs"] = Insert(context, "@@TYPES@@", attributes.AsSpan());
+
+        static string Insert(string template, string marker, ReadOnlySpan<char> content)
+        {
+            int index = template.IndexOf(marker, StringComparison.Ordinal);
+            return string.Concat(template.AsSpan(0, index), content, template.AsSpan(index + marker.Length));
+        }
     }
 
     internal string GetType(JsonNode schema, string name)
@@ -105,14 +128,16 @@ internal sealed class SchemaEmitter
         if (!_scopes.ContainsKey(schema)) Index(schema, _baseUri);
         return Type(schema, name);
     }
-    internal static string Template(string name)
+    private static readonly ConcurrentDictionary<string, string> _templates = new(StringComparer.Ordinal);
+
+    private static string Template(string name) => _templates.GetOrAdd(name, static name =>
     {
         using Stream stream =
             typeof(SchemaEmitter).Assembly.GetManifestResourceStream("JsonSchema.Templates." + name + ".txt") ??
             throw new InvalidOperationException("Missing generation template: " + name);
         using var reader = new StreamReader(stream);
         return reader.ReadToEnd();
-    }
+    });
 
     private void Index(JsonNode schema, Uri scope)
     {
@@ -460,28 +485,58 @@ internal sealed class SchemaEmitter
 
         foreach ((string jsonName, List<JsonNode> candidates) in properties)
         {
-            List<JsonNode> constrained = candidates.Where(x => x is not JsonObject o || o.Any(p => p.Key is not ("title" or "description" or "default" or "examples" or "version" or "features"))).ToList();
-            JsonNode property = constrained.FirstOrDefault() ?? candidates[0];
+            JsonNode property = candidates[0];
+            JsonNode? first = null;
+            bool conflict = false;
+            // Resolve all aliases, even after a conflict, so malformed references are still diagnosed.
+            foreach (JsonNode candidate in candidates)
+            {
+                if (candidate is JsonObject metadata && !metadata.Any(p => p.Key is not ("title" or "description" or "default" or "examples" or "version" or "features")))
+                    continue;
+
+                JsonNode resolved = candidate is JsonObject declaration && declaration["$ref"] is JsonValue reference
+                    ? Resolve(candidate, reference.GetValue<string>())
+                    : candidate;
+                if (first == null)
+                {
+                    property = candidate;
+                    first = resolved;
+                }
+                else if (!conflict)
+                    conflict = !JsonNode.DeepEquals(first, resolved);
+            }
+
             string member = CSharpNames.Unique(jsonName, memberNames);
-            // Resolve aliases before comparing inherited declarations. Different constraints must not be silently discarded.
-            List<JsonNode> resolved = constrained.Select(x => x is JsonObject o && o["$ref"] is JsonValue r ? Resolve(x, r.GetValue<string>()) : x).ToList();
-            string type = resolved.Count < 2 || resolved.All(x => JsonNode.DeepEquals(resolved[0], x))
-                ? Type(property, name + member)
-                : Fallback(property, "Intersecting property schemas");
+            string type = conflict ? Fallback(property, "Intersecting property schemas") : Type(property, name + member);
             bool isRequired = required.Contains(jsonName);
             if (property is JsonObject p && p["description"] is JsonValue desc)
-                code.AppendLine("    /// <summary>" + CSharpNames.Xml(desc.GetValue<string>()) + "</summary>");
-            code.AppendLine("    [global::System.Text.Json.Serialization.JsonPropertyName(" +
-                            CSharpNames.Literal(jsonName) + ")]");
-            if (!isRequired)
+            {
+                code.Append("    /// <summary>");
+                code.Append(CSharpNames.Xml(desc.GetValue<string>()));
+                code.AppendLine("</summary>");
+            }
+            code.Append("    [global::System.Text.Json.Serialization.JsonPropertyName(");
+            code.Append(CSharpNames.Literal(jsonName));
+            code.AppendLine(")]");
+            if (isRequired)
+            {
+                code.Append("    public required ");
+                code.Append(type);
+            }
+            else
             {
                 RegisterOptional(type);
                 code.AppendLine(
                     "    [global::System.Text.Json.Serialization.JsonIgnore(Condition = global::System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]");
-                type = "global::" + _options.Namespace + ".Optional<" + type + ">";
+                code.Append("    public global::");
+                code.Append(_options.Namespace);
+                code.Append(".Optional<");
+                code.Append(type);
+                code.Append(">");
             }
-
-            code.AppendLine("    public " + (isRequired ? "required " : "") + type + " " + member + " { get; set; }\n");
+            code.Append(" ");
+            code.Append(member);
+            code.AppendLine(" { get; set; }\n");
         }
 
         // Preserve additional and pattern properties without dropping payload data.
