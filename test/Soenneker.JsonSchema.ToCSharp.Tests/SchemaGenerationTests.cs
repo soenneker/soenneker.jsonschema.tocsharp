@@ -1,3 +1,5 @@
+using Soenneker.Utils.Directory.Abstract;
+using Soenneker.Utils.File.Abstract;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -94,7 +96,7 @@ public sealed class SchemaGenerationTests : HostedUnitTest
     public async ValueTask AdaptiveCards_compile_and_round_trip(CancellationToken cancellationToken)
     {
         // Microsoft AdaptiveCards, MIT: schemas/1.5.0/adaptive-card.json, retrieved 2026-09-24.
-        string json = await File.ReadAllTextAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "adaptive-card-1.5.json"), cancellationToken: cancellationToken);
+        string json = await Resolve<IFileUtil>(true).Read(Path.Combine(AppContext.BaseDirectory, "Fixtures", "adaptive-card-1.5.json"), cancellationToken: cancellationToken);
         JsonSchemaToCSharpResult result = _generator.Generate(json, new() { Namespace = "Cards" }, cancellationToken: cancellationToken);
         Check(result.Diagnostics.Count == 0, string.Join('\n', result.Diagnostics));
         string root = result.NamedTypes["#/definitions/AdaptiveCard"];
@@ -154,38 +156,38 @@ public sealed class SchemaGenerationTests : HostedUnitTest
     public async ValueTask Files_require_explicit_overwrite(CancellationToken cancellationToken)
     {
         string directory = Path.Combine(Path.GetTempPath(), "schema-test-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(directory);
+        await Resolve<IFileUtil>(true).CreateDirectory(directory, cancellationToken: cancellationToken);
         try
         {
             string input = Path.Combine(directory, "schema.json");
             string output = Path.Combine(directory, "output");
-            await File.WriteAllTextAsync(input, "{\"type\":\"object\"}", cancellationToken: cancellationToken);
+            await Resolve<IFileUtil>(true).Write(input, "{\"type\":\"object\"}", cancellationToken: cancellationToken);
             var first = await _generator.GenerateFile(input, output, cancellationToken: cancellationToken);
             string path = Path.Combine(output, first.Files.Keys.First());
-            await File.WriteAllTextAsync(path, "sentinel", cancellationToken: cancellationToken);
+            await Resolve<IFileUtil>(true).Write(path, "sentinel", cancellationToken: cancellationToken);
             try { await _generator.GenerateFile(input, output, cancellationToken: cancellationToken); throw new Exception("Overwrite accepted"); }
             catch (IOException) { }
-            Check(await File.ReadAllTextAsync(path, cancellationToken: cancellationToken) == "sentinel", "Existing output changed");
+            Check(await Resolve<IFileUtil>(true).Read(path, cancellationToken: cancellationToken) == "sentinel", "Existing output changed");
             await _generator.GenerateFile(input, output, new() { Overwrite = true }, cancellationToken: cancellationToken);
-            Check(await File.ReadAllTextAsync(path, cancellationToken: cancellationToken) != "sentinel", "Explicit overwrite failed");
+            Check(await Resolve<IFileUtil>(true).Read(path, cancellationToken: cancellationToken) != "sentinel", "Explicit overwrite failed");
         }
-        finally { Directory.Delete(directory, true); }
+        finally { await Resolve<IDirectoryUtil>(true).Delete(directory); }
     }
 
-    private static async Task CompileAndRun(JsonSchemaToCSharpResult result, string program, CancellationToken cancellationToken = default)
+    private async Task CompileAndRun(JsonSchemaToCSharpResult result, string program, CancellationToken cancellationToken = default)
     {
         string directory = Path.Combine(Path.GetTempPath(), "schema-consumer-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(directory);
+        await Resolve<IDirectoryUtil>(true).Create(directory, cancellationToken: cancellationToken);
         try
         {
             foreach ((string relative, string source) in result.Files)
             {
                 string path = Path.Combine(directory, relative);
-                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                await File.WriteAllTextAsync(path, source, cancellationToken: cancellationToken);
+                await Resolve<IDirectoryUtil>(true).Create(Path.GetDirectoryName(path)!, cancellationToken: cancellationToken);
+                await Resolve<IFileUtil>(true).Write(path, source, cancellationToken: cancellationToken);
             }
-            await File.WriteAllTextAsync(Path.Combine(directory, "Program.cs"), program, cancellationToken: cancellationToken);
-            await File.WriteAllTextAsync(Path.Combine(directory, "Consumer.csproj"), """"
+            await Resolve<IFileUtil>(true).Write(Path.Combine(directory, "Program.cs"), program, cancellationToken: cancellationToken);
+            await Resolve<IFileUtil>(true).Write(Path.Combine(directory, "Consumer.csproj"), """"
                 <Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><TargetFramework>net10.0</TargetFramework><OutputType>Exe</OutputType>
                 <Nullable>enable</Nullable><JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
                 </PropertyGroup></Project>
@@ -199,7 +201,7 @@ public sealed class SchemaGenerationTests : HostedUnitTest
             catch { process.Kill(true); await process.WaitForExitAsync(); throw; }
             Check(process.ExitCode == 0, await stdout + await stderr);
         }
-        finally { Directory.Delete(directory, true); }
+        finally { await Resolve<IDirectoryUtil>(true).Delete(directory); }
     }
 
     private static void Check(bool condition, string message) { if (!condition) throw new Exception(message); }
