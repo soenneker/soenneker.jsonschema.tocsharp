@@ -1,11 +1,14 @@
 using System.Threading;
 using System.Threading.Tasks;
 namespace Soenneker.JsonSchema.ToCSharp.Abstract;
-/// <summary>Generates System.Text.Json C# models from JSON Schema draft 6 or 7, without protocol assumptions.</summary>
+/// <summary>Generates System.Text.Json C# models from JSON Schema Draft 6, Draft 7 and Draft 2020-12.</summary>
 public interface IJsonSchemaToCSharp
 {
     /// <summary>Generates models, converters, optional-value support, and serialization metadata in memory.
-    /// Supports local and explicitly supplied external references. Does not enforce every schema validation constraint.</summary>
+    /// Supports local and explicitly supplied external references. Draft 2020-12 supports named anchors,
+    /// object members alongside references, and positional arrays represented by lists of the allowed item types.
+    /// Model generation does not enforce every validation constraint. Dynamic references that require
+    /// rebinding across resources cannot be represented by a single C# type.</summary>
     /// <param name="schemaJson">An object or boolean schema.</param>
     /// <param name="options">Naming, reference resolution, and fallback policies.</param>
     /// <param name="cancellationToken">Cancels generation.</param>

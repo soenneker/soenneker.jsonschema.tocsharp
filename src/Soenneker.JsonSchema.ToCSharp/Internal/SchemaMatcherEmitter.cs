@@ -10,7 +10,7 @@ using Soenneker.Utils.PooledStringBuilders;
 namespace Soenneker.JsonSchema.ToCSharp.Internal;
 
 // Compiles the supported union-matching rules once, while building the client.
-internal sealed class SchemaMatcherEmitter(string ns, Func<JsonNode, string, JsonNode> resolve, CancellationToken ct)
+internal sealed class SchemaMatcherEmitter(string ns, Func<JsonNode, string, JsonNode> resolve, Func<JsonNode, bool> isDraft2020, CancellationToken ct)
 {
     private readonly Dictionary<JsonNode, string> _names = new();
     private readonly List<JsonNode> _schemas = [];
@@ -102,10 +102,16 @@ internal sealed class SchemaMatcherEmitter(string ns, Func<JsonNode, string, Jso
             code.AppendLine("        return " + (schema.GetValueKind() == JsonValueKind.True ? "true" : "false") + ";");
             return;
         }
-        if (obj["$ref"] is JsonValue reference)
+        bool modern = isDraft2020(schema);
+        if (SchemaKeywords.Reference(obj, modern) is JsonValue reference)
         {
-            code.AppendLine("        return " + Call(resolve(schema, reference.GetValue<string>())) + ";");
-            return;
+            string match = Call(resolve(schema, reference.GetValue<string>()));
+            if (!modern)
+            {
+                code.AppendLine("        return " + match + ";");
+                return;
+            }
+            code.AppendLine("        if (!" + match + ") return false;");
         }
         if (obj["type"] is { } type)
         {
@@ -132,9 +138,18 @@ internal sealed class SchemaMatcherEmitter(string ns, Func<JsonNode, string, Jso
         JsonObject? properties = obj["properties"] as JsonObject;
         JsonObject? patterns = obj["patternProperties"] as JsonObject;
         HashSet<string> required = (obj["required"] as JsonArray)?.Select(n => n!.GetValue<string>()).ToHashSet(StringComparer.Ordinal) ?? [];
-        if (properties != null || required.Count > 0 || patterns != null || obj.ContainsKey("additionalProperties"))
+        JsonNode? additional = SchemaKeywords.AdditionalProperties(obj, modern);
+        if (properties != null || required.Count > 0 || patterns != null || additional != null ||
+            modern && (obj.ContainsKey("dependentRequired") || obj.ContainsKey("dependentSchemas")))
         {
             code.AppendLine("        if (value.ValueKind == JsonValueKind.Object)\n        {");
+            if (modern && obj["dependentRequired"] is JsonObject dependencies)
+                foreach ((string key, JsonNode? names) in dependencies)
+                    foreach (JsonNode? dependent in names!.AsArray())
+                        code.AppendLine("            if (value.TryGetProperty(" + Utf8(key) + ", out _) && !value.TryGetProperty(" + Utf8(dependent!.GetValue<string>()) + ", out _)) return false;");
+            if (modern && obj["dependentSchemas"] is JsonObject dependentSchemas)
+                foreach ((string key, JsonNode? rule) in dependentSchemas)
+                    code.AppendLine("            if (value.TryGetProperty(" + Utf8(key) + ", out _) && !" + Call(rule!) + ") return false;");
             foreach (string member in required.Where(m => properties?.ContainsKey(m) != true))
                 code.AppendLine("            if (!value.TryGetProperty(" + Utf8(member) + ", out _)) return false;");
             int index = 0;
@@ -146,10 +161,10 @@ internal sealed class SchemaMatcherEmitter(string ns, Func<JsonNode, string, Jso
                     bool needed = required.Contains(name);
                     code.AppendLine("            if (" + (needed ? "!" : "") + "value.TryGetProperty(" + Utf8(name) + ", out var " + variable + ") " + (needed ? "||" : "&&") + " !" + Call(member!, variable) + ") return false;");
                 }
-            if (patterns?.Count > 0 || obj["additionalProperties"] is { } additional && additional.GetValueKind() != JsonValueKind.True)
+            bool checkAdditional = additional != null && additional.GetValueKind() != JsonValueKind.True;
+            if (patterns?.Count > 0 || checkAdditional)
             {
                 code.AppendLine("            foreach (var property in value.EnumerateObject())\n            {");
-                bool checkAdditional = obj["additionalProperties"] is { } a && a.GetValueKind() != JsonValueKind.True;
                 if (checkAdditional)
                     code.AppendLine("                bool known = " + (properties?.Count > 0 ? string.Join(" || ", properties.Select(p => "property.NameEquals(" + Utf8(p.Key) + ")")) : "false") + ";");
                 if (patterns != null)
@@ -159,12 +174,14 @@ internal sealed class SchemaMatcherEmitter(string ns, Func<JsonNode, string, Jso
                         if (regex < 0) { regex = _regexes.Count; _regexes.Add(pattern); }
                         code.AppendLine("                if (Pattern" + regex + "().IsMatch(property.Name))\n                {\n" + (checkAdditional ? "                    known = true;\n" : "") + "                    if (!" + Call(rule!, "property.Value") + ") return false;\n                }");
                     }
-                if (checkAdditional) code.AppendLine("                if (!known && !" + Call(obj["additionalProperties"]!, "property.Value") + ") return false;");
+                if (checkAdditional) code.AppendLine("                if (!known && !" + Call(additional!, "property.Value") + ") return false;");
                 code.AppendLine("            }");
             }
             code.AppendLine("        }");
         }
-        if (obj["items"] is { } items && items is not JsonArray)
+        if (modern && (obj.ContainsKey("prefixItems") || obj.ContainsKey("contains")))
+            EmitArray(obj, ref code);
+        else if (SchemaKeywords.Items(obj, modern) is { } items && items is not JsonArray)
             code.AppendLine("        if (value.ValueKind == JsonValueKind.Array)\n            foreach (var item in value.EnumerateArray()) if (!" + Call(items, "item") + ") return false;");
         if (obj.ContainsKey("minimum") || obj.ContainsKey("maximum"))
         {
@@ -196,5 +213,25 @@ internal sealed class SchemaMatcherEmitter(string ns, Func<JsonNode, string, Jso
             code.AppendLine("        }");
         }
         code.AppendLine("        return true;");
+    }
+
+    private void EmitArray(JsonObject obj, ref PooledStringBuilder code)
+    {
+        JsonArray? prefix = obj["prefixItems"] as JsonArray;
+        int count = prefix?.Count ?? 0;
+        code.AppendLine("        if (value.ValueKind == JsonValueKind.Array)\n        {");
+        for (int i = 0; i < count; i++)
+            code.AppendLine("            if (value.GetArrayLength() > " + i + " && !" + Call(prefix![i]!, "value[" + i + "]") + ") return false;");
+        if (SchemaKeywords.Items(obj, true) is { } tail)
+            code.AppendLine("            for (int i = " + count + "; i < value.GetArrayLength(); i++) if (!" + Call(tail, "value[i]") + ") return false;");
+        if (obj["contains"] is { } contains)
+        {
+            code.AppendLine("            int matches = 0;");
+            code.AppendLine("            foreach (var item in value.EnumerateArray()) if (" + Call(contains, "item") + ") matches++;");
+            code.AppendLine("            if (matches < " + (obj["minContains"]?.GetValue<int>() ?? 1) + ") return false;");
+            if (obj["maxContains"] is { } max)
+                code.AppendLine("            if (matches > " + max.GetValue<int>() + ") return false;");
+        }
+        code.AppendLine("        }");
     }
 }

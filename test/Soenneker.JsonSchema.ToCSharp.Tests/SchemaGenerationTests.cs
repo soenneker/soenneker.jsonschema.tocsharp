@@ -137,6 +137,120 @@ public sealed class SchemaGenerationTests : HostedUnitTest
     }
 
     [Test]
+    public async ValueTask Draft2020_definitions_anchors_and_reference_siblings_round_trip(CancellationToken cancellationToken)
+    {
+        var result = _generator.Generate("""
+            {"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://example.org/platform",
+             "$defs":{
+               "Base":{"type":"object","$anchor":"base","properties":{"symbol":{"type":"string"}}},
+               "GuidanceResponse":{"$ref":"#base","required":["symbol","guidance"],
+                 "properties":{"guidance":{"type":"array","items":{"$ref":"#/$defs/Observation"}}}},
+               "Observation":{"$dynamicAnchor":"observation","type":"object","required":["metric","low"],
+                 "properties":{"metric":{"type":"string"},"low":{"type":["number","null"]},
+                   "previous":{"anyOf":[{"type":"null"},{"$dynamicRef":"#observation"}]}}}}}
+            """, new() { Namespace = "Example" }, cancellationToken);
+        Check(result.RootType == "global::System.Text.Json.JsonElement", result.RootType);
+        Check(result.NamedTypes.Count == 3 && result.Diagnostics.Count == 0, "Unexpected bundle output");
+        string type = result.NamedTypes["#/$defs/GuidanceResponse"];
+        await CompileAndRun(result, $$$""""
+            using System.Text.Json;
+            var options = Example.SchemaJsonContext.Default.Options;
+            const string json = """{"symbol":"ABC","guidance":[{"metric":"EPS","low":1.50,"previous":{"metric":"EPS","low":null}}]}""";
+            var value = JsonSerializer.Deserialize<{{{type}}}>(json, options)!;
+            if (value.Symbol != "ABC" || value.Guidance[0].Low != 1.5m || value.Guidance[0].Previous.Value!.Low != null)
+                throw new System.Exception("Incorrect generated model");
+            string output = JsonSerializer.Serialize(value, options);
+            if (!JsonElement.DeepEquals(JsonDocument.Parse(json).RootElement, JsonDocument.Parse(output).RootElement))
+                throw new System.Exception(output);
+            try { JsonSerializer.Deserialize<{{{type}}}>("""{"guidance":[]}""", options); }
+            catch (JsonException) { return; }
+            throw new System.Exception("Required reference sibling was ignored");
+            """", cancellationToken);
+    }
+
+    [Test]
+    public async ValueTask Draft2020_matches_referenced_constraints_prefixes_and_dependencies(CancellationToken cancellationToken)
+    {
+        var result = _generator.Generate("""
+            {"$schema":"https://json-schema.org/draft/2020-12/schema#","$id":"https://example.org/test",
+             "title":"Choice","$defs":{"Label":{"type":"string","$anchor":"label"}},
+             "oneOf":[
+                {"$ref":"#label","pattern":"^A"},
+                {"$ref":"#label","pattern":"^B"},
+                {"type":"array","prefixItems":[{"$ref":"#label"},{"type":"integer"}],"minItems":2,"unevaluatedItems":false},
+                {"type":"array","prefixItems":[{"type":"integer"}],"items":{"type":"string"},
+                 "contains":{"type":"string"},"minContains":1,"maxContains":1},
+                {"type":"object","dependentRequired":{"a":["b"]},"dependentSchemas":{"b":{"required":["c"]}},"required":["a"]},
+                {"type":"object","properties":{"d":{"type":"integer"}},"required":["d"],"unevaluatedProperties":false}]}
+            """, new() { Namespace = "Example" }, cancellationToken);
+        await CompileAndRun(result, """"
+            using System.Text.Json;
+            using Example.Models;
+            var options = Example.SchemaJsonContext.Default.Options;
+            Choice Read(string json) => JsonSerializer.Deserialize<Choice>(json, options)!;
+            var tuple = Read("""["item",2]""").AsVariant3();
+            if (tuple[0].AsVariant1() != "item" || tuple[1].AsVariant2() != 2 || Read("\"A\"").Variant != 1 ||
+                Read("\"B\"").Variant != 2 || Read("""[1,"x"]""").Variant != 4 || Read("""{"a":1,"b":2,"c":3}""").Variant != 5 ||
+                Read("""{"d":4}""").AsVariant6().D != 4)
+                throw new System.Exception("Incorrect union branch");
+            foreach (string json in new[] { "\"C\"", """["item",2,3]""", """[1,"x","y"]""", "[1]", """{"a":1}""",
+                """{"a":1,"b":2}""", """{"d":4,"extra":1}""" })
+            {
+                try { Read(json); }
+                catch (JsonException) { continue; }
+                throw new System.Exception("Invalid variant accepted: " + json);
+            }
+            """", cancellationToken);
+    }
+
+    [Test]
+    public void Draft2020_scopes_anchors_to_resources_and_keeps_legacy_reference_semantics()
+    {
+        const string bundle = """
+            {"$schema":"https://json-schema.org/draft/2020-12/schema","$id":"https://example.org/main",
+             "$defs":{"Alias":{"$ref":"other#value"},"Local":{"$ref":"#value"},"Name":{"$anchor":"value","type":"string"}}}
+            """;
+        var result = _generator.Generate(bundle, new()
+        {
+            ExternalSchemas = new Dictionary<string, string>
+            {
+                ["https://example.org/other"] = """
+                    {"$schema":"https://json-schema.org/draft/2020-12/schema","$defs":{"Number":{"$anchor":"value","type":"integer"}}}
+                    """
+            }
+        });
+        Check(result.NamedTypes["#/$defs/Alias"] == "long" && result.NamedTypes["#/$defs/Local"] == "string", "Wrong resource");
+        Expect<ArgumentException>(() => _generator.Generate("""
+            {"$schema":"https://json-schema.org/draft/2020-12/schema","$anchor":"a","$defs":{"B":{"$anchor":"a"}}}
+            """));
+        Expect<ArgumentException>(() => _generator.Generate("""
+            {"$schema":"https://json-schema.org/draft/2020-12/schema","type":"array","items":[{"type":"integer"}]}
+            """));
+        var legacy = _generator.Generate("""
+            {"$schema":"http://json-schema.org/draft-07/schema#","$ref":"#/definitions/Name",
+             "definitions":{"Name":{"type":"string"}},"properties":{"ignored":{"type":"integer"}}}
+            """);
+        Check(legacy.RootType == "string", "Draft 7 reference siblings changed");
+    }
+
+    [Test]
+    public void Draft2020_preserves_typed_collections_and_rejects_ambiguous_dynamic_bindings()
+    {
+        var result = _generator.Generate("""
+            {"$schema":"https://json-schema.org/draft/2020-12/schema","$defs":{
+              "Map":{"type":"object","unevaluatedProperties":{"type":"number"}},
+              "Pair":{"type":"array","prefixItems":[{"type":"integer"},{"type":"integer"}],"items":false}}}
+            """);
+        Check(result.NamedTypes["#/$defs/Map"].EndsWith("Dictionary<string, decimal>", StringComparison.Ordinal), "Untyped dictionary");
+        Check(result.NamedTypes["#/$defs/Pair"].EndsWith("List<long>", StringComparison.Ordinal), "Untyped pair");
+        Expect<NotSupportedException>(() => _generator.Generate("""
+            {"$schema":"https://json-schema.org/draft/2020-12/schema","$dynamicAnchor":"node","$ref":"tree",
+             "$defs":{"Tree":{"$id":"tree","$dynamicAnchor":"node","type":"object",
+              "properties":{"child":{"$dynamicRef":"#node"}}}}}
+            """));
+    }
+
+    [Test]
     public void References_dialects_and_diagnostics()
     {
         var result = _generator.Generate("""{"$ref":"https://example.com/types.json#/$defs/Value"}""", new()
@@ -144,7 +258,7 @@ public sealed class SchemaGenerationTests : HostedUnitTest
             ExternalSchemas = new Dictionary<string, string> { ["https://example.com/types.json"] = """{"$defs":{"Value":{"type":"object","properties":{"id":{"type":"integer"}}}}}""" }
         });
         Check(result.RootType.EndsWith(".Value", StringComparison.Ordinal), result.RootType);
-        Expect<NotSupportedException>(() => _generator.Generate("""{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object"}"""));
+        Expect<NotSupportedException>(() => _generator.Generate("""{"$schema":"https://example.com/unknown","type":"object"}"""));
         Expect<NotSupportedException>(() => _generator.Generate("""{"$ref":"https://example.com/missing"}"""));
         Expect<NotSupportedException>(() => _generator.Generate("""{"type":"array","items":[{"type":"string"}]}"""));
         var fallback = _generator.Generate("""{"type":"array","items":[{"type":"string"}]}""", new() { FailOnUntypedSchemas = false });

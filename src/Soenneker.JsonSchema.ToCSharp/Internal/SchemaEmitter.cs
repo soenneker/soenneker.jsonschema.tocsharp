@@ -25,6 +25,8 @@ internal sealed class SchemaEmitter
     private readonly HashSet<JsonNode> _resolving = [];
     private readonly HashSet<string> _names = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<JsonNode, Uri> _scopes = new();
+    private readonly HashSet<JsonNode> _draft2020 = [];
+    private readonly Dictionary<string, int> _dynamicAnchors = new(StringComparer.Ordinal);
     private readonly Dictionary<string, JsonNode> _ids = new(StringComparer.Ordinal);
     private readonly Uri _baseUri = new("https://jsonschema.invalid/schema");
     private readonly HashSet<string> _optionalTypes = new(StringComparer.Ordinal);
@@ -37,7 +39,7 @@ internal sealed class SchemaEmitter
         _options = options;
         _ct = ct;
         _root = document;
-        _matchers = new SchemaMatcherEmitter(options.Namespace, Resolve, ct);
+        _matchers = new SchemaMatcherEmitter(options.Namespace, Resolve, _draft2020.Contains, ct);
         _names.UnionWith(["Optional", "OptionalConverterFactory", "Models", "SchemaJsonContext", "JsonTypes", "JsonTypeCache", "UnionMatchers"]);
         _names.UnionWith([
             "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
@@ -49,7 +51,7 @@ internal sealed class SchemaEmitter
         {
             var resource = new Uri(uri, UriKind.Absolute);
             JsonNode extra = JsonUtil.Deserialize(json, GeneratorJsonContext.Default.JsonNode) ?? throw new ArgumentException("External schema cannot be null: " + uri);
-            Index(extra, resource);
+            Index(extra, resource, _draft2020.Contains(_root));
             if (!_ids.TryAdd(resource.AbsoluteUri, extra) && !ReferenceEquals(_ids[resource.AbsoluteUri], extra))
                 throw new ArgumentException("Duplicate schema resource: " + uri);
         }
@@ -139,44 +141,79 @@ internal sealed class SchemaEmitter
         return reader.ReadToEnd();
     });
 
-    private void Index(JsonNode schema, Uri scope)
+    private void Index(JsonNode schema, Uri scope, bool draft2020 = false, bool copy = false)
     {
         _ct.ThrowIfCancellationRequested();
         if (schema is JsonObject obj)
         {
-            if (obj["$schema"] is JsonValue dialect && dialect.TryGetValue(out string? dialectText) &&
-                dialectText?.TrimEnd('#') is not ("http://json-schema.org/draft-07/schema" or "http://json-schema.org/draft-06/schema"))
-                throw new NotSupportedException("Supported JSON Schema dialects are draft 6 and draft 7; found " + dialectText);
+            if (obj["$schema"] is JsonValue dialect && dialect.TryGetValue(out string? dialectText))
+                draft2020 = dialectText?.TrimEnd('#') switch
+                {
+                    "https://json-schema.org/draft/2020-12/schema" => true,
+                    "http://json-schema.org/draft-07/schema" or "http://json-schema.org/draft-06/schema" => false,
+                    _ => throw new NotSupportedException("Supported JSON Schema dialects are Draft 6, 7 and 2020-12. Found " + dialectText)
+                };
             if (obj["$id"] is JsonValue id && id.TryGetValue(out string? idText))
             {
                 scope = new Uri(scope, idText);
-                if (!_ids.TryAdd(scope.AbsoluteUri, schema))
+                if (draft2020 && scope.Fragment.Length > 1)
+                    throw new ArgumentException("Draft 2020-12 $id cannot have a non-empty fragment: " + idText);
+                if (!copy && !_ids.TryAdd(scope.AbsoluteUri, schema))
                     throw new ArgumentException("Duplicate schema $id: " + scope);
+            }
+            if (draft2020)
+            {
+                if (obj["items"] is JsonArray)
+                    throw new ArgumentException("Draft 2020-12 uses prefixItems for positional schemas at " + Location(schema));
+                if (obj.ContainsKey("prefixItems") && obj["prefixItems"] is not JsonArray { Count: > 0 })
+                    throw new ArgumentException("Expected a nonempty prefixItems array at " + Location(schema));
+                if (!copy && obj["$anchor"] is JsonValue anchor)
+                    RegisterAnchor(anchor.GetValue<string>(), scope, schema);
+                if (!copy && obj["$dynamicAnchor"] is JsonValue dynamicAnchor)
+                {
+                    string name = dynamicAnchor.GetValue<string>();
+                    RegisterAnchor(name, scope, schema);
+                    _dynamicAnchors[name] = _dynamicAnchors.GetValueOrDefault(name) + 1;
+                }
             }
         }
 
         _scopes[schema] = scope;
-        foreach (JsonNode child in Children(schema))
-            Index(child, scope);
+        if (draft2020) _draft2020.Add(schema);
+        foreach (JsonNode child in Children(schema, draft2020))
+            Index(child, scope, draft2020, copy);
     }
 
-    private static IEnumerable<JsonNode> Children(JsonNode schema)
+    private void RegisterAnchor(string name, Uri scope, JsonNode schema)
+    {
+        if (!Regex.IsMatch(name, @"\A[A-Za-z_][-A-Za-z0-9._]*\z", RegexOptions.CultureInvariant))
+            throw new ArgumentException("Invalid schema anchor: " + name);
+        string uri = new Uri(scope, "#" + name).AbsoluteUri;
+        if (!_ids.TryAdd(uri, schema))
+            throw new ArgumentException("Duplicate schema anchor: " + uri);
+    }
+
+    private static IEnumerable<JsonNode> Children(JsonNode schema, bool draft2020)
     {
         if (schema is not JsonObject obj)
             yield break;
-        foreach (string key in new[] { "properties", "patternProperties", "definitions", "$defs", "dependencies" })
+        foreach (string key in new[] { "properties", "patternProperties", "definitions", "$defs", draft2020 ? "dependentSchemas" : "dependencies" })
             if (obj[key] is JsonObject map)
                 foreach (JsonNode? child in map.Select(x => x.Value))
                     if (child is JsonObject || child?.GetValueKind() is JsonValueKind.True or JsonValueKind.False)
                         yield return child;
         foreach (string key in new[]
                  {
-                     "additionalProperties", "additionalItems", "contains", "propertyNames", "not", "if", "then",
+                     "additionalProperties", draft2020 ? "unevaluatedItems" : "additionalItems", "contains", "propertyNames", "not", "if", "then",
                      "else", "items"
                  })
             if (obj[key] is JsonObject || obj[key]?.GetValueKind() is JsonValueKind.True or JsonValueKind.False)
                 yield return obj[key]!;
-        foreach (string key in new[] { "allOf", "anyOf", "oneOf", "items" })
+        if (draft2020)
+            foreach (string key in new[] { "unevaluatedProperties", "contentSchema" })
+                if (obj[key] is { } child)
+                    yield return child;
+        foreach (string key in new[] { "allOf", "anyOf", "oneOf", draft2020 ? "prefixItems" : "items" })
             if (obj[key] is JsonArray array)
                 foreach (JsonNode? child in array)
                     if (child != null)
@@ -188,10 +225,14 @@ internal sealed class SchemaEmitter
     private JsonNode Resolve(JsonNode schema, string reference)
     {
         Uri scope = _scopes.GetValueOrDefault(schema, _baseUri);
-        if (_resolved.TryGetValue((scope.AbsoluteUri, reference), out JsonNode? resolved))
-            return resolved;
+        if (!_resolved.TryGetValue((scope.AbsoluteUri, reference), out JsonNode? resolved))
+            _resolved[(scope.AbsoluteUri, reference)] = resolved = ResolveReference(new Uri(scope, reference), reference);
 
-        return _resolved[(scope.AbsoluteUri, reference)] = ResolveReference(new Uri(scope, reference), reference);
+        if (_draft2020.Contains(schema) && schema["$dynamicRef"] != null && resolved is JsonObject target &&
+            target["$dynamicAnchor"] is JsonValue anchor && _dynamicAnchors.GetValueOrDefault(anchor.GetValue<string>()) > 1 &&
+            new Uri(scope, reference).Fragment == "#" + anchor.GetValue<string>())
+            throw new NotSupportedException("A dynamic reference with multiple possible bindings requires runtime scope: " + reference);
+        return resolved;
     }
 
     private JsonNode ResolveReference(Uri target, string reference)
@@ -248,15 +289,26 @@ internal sealed class SchemaEmitter
         }
     }
 
+    private JsonValue? Reference(JsonObject obj) => SchemaKeywords.Reference(obj, _draft2020.Contains(obj));
+
     private string BuildType(JsonNode schema, string suggestion)
     {
         if (schema is not JsonObject obj)
             return schema.GetValueKind() == JsonValueKind.True ? _element : Fallback(schema, "Unsatisfiable boolean schema");
-        if (obj["$ref"] is JsonValue reference)
+        if (Reference(obj) is JsonValue reference)
         {
             string text = reference.GetValue<string>();
             JsonNode target = Resolve(schema, text);
-            // Draft 7 ignores all siblings of $ref.
+            if (_draft2020.Contains(schema))
+            {
+                // In 2020-12 a reference is an applicator. Its siblings also constrain the instance.
+                if (obj.ContainsKey("properties") || obj.ContainsKey("required") || obj.ContainsKey("allOf"))
+                    return Intersection(obj, suggestion);
+                if (obj.ContainsKey("anyOf") || obj.ContainsKey("oneOf") || obj.ContainsKey("prefixItems"))
+                    return Fallback(schema, "Reference combined with a second shape");
+                if (obj["enum"] is JsonArray { Count: > 0 } choices && choices.All(v => v?.GetValueKind() == JsonValueKind.String))
+                    return EmitEnum(schema, suggestion, choices);
+            }
             return Type(target, ReferenceName(target, text, suggestion));
         }
 
@@ -272,12 +324,10 @@ internal sealed class SchemaEmitter
 
         if (obj["allOf"] is JsonArray allOf)
         {
-            if (allOf.Count == 1 && !obj.ContainsKey("properties") && !obj.ContainsKey("type"))
+            if (allOf.Count == 1 && !obj.ContainsKey("properties") && !obj.ContainsKey("type") &&
+                (!_draft2020.Contains(obj) || !obj.ContainsKey("required")))
                 return Type(allOf[0]!, suggestion);
-            var parts = new List<JsonObject>();
-            if (ObjectParts(schema, parts, []) && parts.Any(p => HasObjectType(p)))
-                return EmitObject(schema, suggestion, obj, parts);
-            return Fallback(schema, "allOf intersection without a single object shape");
+            return Intersection(obj, suggestion);
         }
 
         List<string> types = obj["type"] switch
@@ -317,7 +367,8 @@ internal sealed class SchemaEmitter
             "integer" => obj["format"]?.ToString() is "uint64" or "uint" ? "ulong" : "long",
             "number" => "decimal",
             "boolean" => "bool",
-            _ when nullable || obj.Count == 0 || obj.All(p => p.Key is "description" or "title" or "default" or "$schema" or "$id" or "id" or "definitions" or "$defs" or "examples") => _element,
+            _ when nullable || obj.All(p => p.Key is "description" or "title" or "default" or "$schema" or "$id" or "id"
+                or "definitions" or "$defs" or "examples" or "$comment" or "$anchor" or "$dynamicAnchor" or "deprecated" or "readOnly" or "writeOnly") => _element,
             _ when _options.InferTypesFromKeywords && obj.ContainsKey("pattern") => "string",
             _ when _options.InferTypesFromKeywords && obj.ContainsKey("properties") => EmitObject(schema, suggestion, obj),
             _ when obj["const"] is JsonValue constant && constant.TryGetValue<string>(out _) => EmitEnum(schema, suggestion, new JsonArray(obj["const"]!.DeepClone())),
@@ -334,22 +385,31 @@ internal sealed class SchemaEmitter
         return tail is "#" or "" ? fallback : Uri.UnescapeDataString(tail).Replace("~1", "/").Replace("~0", "~");
     }
 
-    private string EmitUnion(JsonNode schema, string suggestion, JsonArray union, bool exclusive)
+    private string EmitUnion(JsonNode schema, string suggestion, IEnumerable<JsonNode?> union, bool exclusive)
     {
         string name = CSharpNames.Unique(suggestion, _names);
         string converter = CSharpNames.Unique(name + "JsonConverter", _names);
         string full = "global::" + _options.Namespace + ".Models." + name;
         _types[schema] = full;
-        JsonObject common = schema.DeepClone().AsObject();
-        common.Remove("oneOf");
-        common.Remove("anyOf");
-        bool hasCommonShape = common.ContainsKey("properties") || common.ContainsKey("required");
+        bool hasCommonShape = schema is JsonObject source && (source.ContainsKey("properties") || source.ContainsKey("required"));
         (JsonNode Node, int Index, string Type)[] variants = union.Select((node, index) =>
         {
-            JsonNode variant = hasCommonShape
-                ? new JsonObject { ["allOf"] = new JsonArray(common.DeepClone(), node!.DeepClone()) }
-                : node!;
-            return (Node: variant, Index: index + 1, Type: GetType(variant, name + "Variant" + (index + 1)));
+            JsonNode variant = node!;
+            if (hasCommonShape)
+            {
+                JsonObject common = schema.DeepClone().AsObject();
+                common.Remove("oneOf");
+                common.Remove("anyOf");
+                common.Remove("$id");
+                variant = new JsonObject { ["allOf"] = new JsonArray(common, node!.DeepClone()) };
+            }
+            // Synthetic branches retain the enclosing resource's scope without declaring its IDs again.
+            if (!_scopes.ContainsKey(variant))
+            {
+                if (!hasCommonShape && variant is JsonObject clone) clone.Remove("$id");
+                Index(variant, _scopes.GetValueOrDefault(schema, _baseUri), _draft2020.Contains(schema), copy: true);
+            }
+            return (Node: variant, Index: index + 1, Type: Type(variant, name + "Variant" + (index + 1)));
         }).ToArray();
         using var code = new PooledStringBuilder(4096);
         code.AppendLine("// <auto-generated/>\n#nullable enable\nnamespace " + _options.Namespace + ".Models;");
@@ -411,15 +471,49 @@ internal sealed class SchemaEmitter
 
     private string EmitArray(JsonNode schema, string suggestion, JsonObject obj)
     {
-        string item = obj["items"] switch
+        bool modern = _draft2020.Contains(schema);
+        JsonNode? items = SchemaKeywords.Items(obj, modern);
+        if (modern)
+        {
+            if (obj["prefixItems"] is JsonArray prefix)
+            {
+                // A list can contain any of the positional types. The matcher checks their actual positions.
+                var allowed = new List<JsonNode>();
+                foreach (JsonNode? entry in prefix.Append(items ?? JsonValue.Create(true)))
+                {
+                    if (entry == null) throw new ArgumentException("Null prefixItems schema at " + Location(obj));
+                    if (entry.GetValueKind() == JsonValueKind.False) break;
+                    if (!allowed.Any(other => JsonNode.DeepEquals(other, entry))) allowed.Add(entry);
+                }
+                string element = allowed.Count switch
+                {
+                    0 => _element,
+                    1 => Type(allowed[0], suggestion + "Item"),
+                    _ => EmitUnion(new JsonObject(), suggestion + "Item", allowed, false)
+                };
+                return "global::System.Collections.Generic.List<" + element + ">";
+            }
+            if (items?.GetValueKind() == JsonValueKind.False)
+                return "global::System.Collections.Generic.List<" + _element + ">";
+        }
+        string item = items switch
         {
             JsonObject child => Type(child, suggestion + "Item"),
             JsonValue child => Type(child, suggestion + "Item"),
             _ => _element
         };
-        if (obj["items"] is JsonArray)
+        if (items is JsonArray)
             _diagnostics.Add(Location(schema) + ": Tuple items are preserved as JsonElement values.");
         return "global::System.Collections.Generic.List<" + item + ">";
+    }
+
+    private string Intersection(JsonObject obj, string suggestion)
+    {
+        var parts = new List<JsonObject>();
+        if (ObjectParts(obj, parts, []) && parts.Any(p => HasObjectType(p) ||
+            _draft2020.Contains(obj) && _options.InferTypesFromKeywords && p.ContainsKey("properties")))
+            return EmitObject(obj, suggestion, obj, parts);
+        return Fallback(obj, "Intersection without a single object shape");
     }
 
     private bool ObjectParts(JsonNode schema, List<JsonObject> parts, HashSet<JsonNode> visiting)
@@ -430,8 +524,11 @@ internal sealed class SchemaEmitter
         {
             if (schema is not JsonObject obj)
                 return schema.GetValueKind() == JsonValueKind.True;
-            if (obj["$ref"] is JsonValue reference)
-                return ObjectParts(Resolve(schema, reference.GetValue<string>()), parts, visiting);
+            if (Reference(obj) is JsonValue reference)
+            {
+                if (!ObjectParts(Resolve(schema, reference.GetValue<string>()), parts, visiting)) return false;
+                if (!_draft2020.Contains(schema)) return true;
+            }
             if (obj.ContainsKey("anyOf") || obj.ContainsKey("oneOf"))
                 return false;
             if (obj["type"] != null && !HasObjectType(obj))
@@ -451,7 +548,7 @@ internal sealed class SchemaEmitter
     private string EmitObject(JsonNode schema, string suggestion, JsonObject obj, List<JsonObject>? parts = null)
     {
         if (parts == null && !ReferenceEquals(schema, _root) && obj["properties"] == null &&
-            obj["patternProperties"] == null && obj["additionalProperties"] is JsonObject items)
+            obj["patternProperties"] == null && SchemaKeywords.AdditionalProperties(obj, _draft2020.Contains(obj)) is JsonObject items)
             return "global::System.Collections.Generic.Dictionary<string, " + Type(items, suggestion + "Value") + ">";
         string name = CSharpNames.Unique(suggestion, _names);
         string fullName = "global::" + _options.Namespace + ".Models." + name;
@@ -494,7 +591,7 @@ internal sealed class SchemaEmitter
                 if (candidate is JsonObject metadata && !metadata.Any(p => p.Key is not ("title" or "description" or "default" or "examples" or "version" or "features")))
                     continue;
 
-                JsonNode resolved = candidate is JsonObject declaration && declaration["$ref"] is JsonValue reference
+                JsonNode resolved = candidate is JsonObject declaration && Reference(declaration) is JsonValue reference
                     ? Resolve(candidate, reference.GetValue<string>())
                     : candidate;
                 if (first == null)
